@@ -169,11 +169,12 @@ jobs:
           cd build/immortalwrt
           BIN_DIR=bin/targets/qualcommax/ipq60xx
           ls -lh "$BIN_DIR"
-          cp "$BIN_DIR"/*zn_m2*squashfs-sysupgrade.bin ../out/zn-m2-slim-6.18.67-squashfs-sysupgrade.bin
-          cp "$BIN_DIR"/*zn_m2*squashfs-factory.ubi ../out/zn-m2-slim-6.18.67-squashfs-factory.ubi
-          cp "$BIN_DIR"/*zn_m2.manifest ../out/zn-m2-slim-6.18.67.manifest
-          cp /tmp/zn-m2-slim.config ../out/zn-m2-slim.config
-          cd ../out
+          OUT_DIR="$GITHUB_WORKSPACE/out"
+          cp "$BIN_DIR"/*zn_m2*squashfs-sysupgrade.bin "$OUT_DIR/zn-m2-slim-6.18.67-squashfs-sysupgrade.bin"
+          cp "$BIN_DIR"/*zn_m2*squashfs-factory.ubi "$OUT_DIR/zn-m2-slim-6.18.67-squashfs-factory.ubi"
+          cp "$BIN_DIR"/*zn_m2.manifest "$OUT_DIR/zn-m2-slim-6.18.67.manifest"
+          cp /tmp/zn-m2-slim.config "$OUT_DIR/zn-m2-slim.config"
+          cd "$OUT_DIR"
           sha256sum * > SHA256SUMS
           cat SHA256SUMS
 
