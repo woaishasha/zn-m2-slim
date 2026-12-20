@@ -1,0 +1,212 @@
+name: Build ZN-M2 Slim ImmortalWrt 6.18.67
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get clean
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison \
+            build-essential bzip2 ccache cmake cpio curl device-tree-compiler \
+            ecj fastjar flex gawk gettext gcc-multilib g++-multilib git gperf \
+            haveged help2man intltool lib32gcc-s1 libc6-dev-i386 libelf-dev \
+            libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev \
+            libncurses-dev libpython3-dev libreadline-dev libssl-dev libtool \
+            lrzsz msmtp nano ninja-build p7zip p7zip-full patch pkgconf \
+            python3 python3-pip python3-ply python3-docutils python3-pyelftools \
+            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo \
+            uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+
+      - name: Cache ImmortalWrt downloads
+        uses: actions/cache@v4
+        with:
+          path: build/dl
+          key: znm2-slim-dl-${{ hashFiles('.github/workflows/build.yml') }}
+          restore-keys: |
+            znm2-slim-dl-
+
+      - name: Prepare minimal ZN-M2 1GB source
+        run: |
+          set -euxo pipefail
+          mkdir -p build out
+
+          # Pinned official ImmortalWrt source used by the ZN-M2 port
+          git init build/immortalwrt
+          git -C build/immortalwrt remote add origin https://github.com/immortalwrt/immortalwrt.git
+          git -C build/immortalwrt fetch --depth 1 origin 3fa0682adfb7909da58c5e5431b56f884b7575a0
+          git -C build/immortalwrt checkout -f FETCH_HEAD
+
+          # Pinned ZN-M2 board support (DTS, NAND layout, board calibration, platform upgrade support)
+          rm -rf /tmp/znhelper
+          ( git init /tmp/znhelper && \
+            git -C /tmp/znhelper remote add origin https://github.com/kgapyfwy08/zn-m2-immortalwrt.git && \
+            git -C /tmp/znhelper fetch --depth 1 origin 43e4b1132a9a53de5926f4aadd9aa4436f00c86c && \
+            git -C /tmp/znhelper checkout -f FETCH_HEAD ) || \
+          ( rm -rf /tmp/znhelper && git clone --depth 1 https://github.com/kgapyfwy08/zn-m2-immortalwrt.git /tmp/znhelper )
+
+          for p in /tmp/znhelper/immortalwrt/patches/*.patch; do
+            git -C build/immortalwrt apply "$p"
+          done
+          cp -a /tmp/znhelper/immortalwrt/overlay/. build/immortalwrt/
+
+          cd build/immortalwrt
+          python3 - <<'PY'
+          from pathlib import Path
+
+          # 1) ZN-M2 hard-modded 1GB RAM support (replace upstream 512MB memory node)
+          dts = Path('target/linux/qualcommax/dts/ipq6000-m2.dts')
+          s = dts.read_text()
+          assert '#include "ipq6018-512m.dtsi"' in s
+          s = s.replace('#include "ipq6018-512m.dtsi"\n', '', 1)
+          anchor = '\tcompatible = "zn,m2", "qcom,ipq6018";\n'
+          assert anchor in s
+          memory = '\n\tmemory@40000000 {\n\t\tdevice_type = "memory";\n\t\treg = <0x0 0x40000000 0x0 0x40000000>;\n\t};\n'
+          s = s.replace(anchor, anchor + memory, 1)
+          dts.write_text(s)
+
+          # 2) Remove Wi-Fi / USB / automount / cpufreq from qualcommax default packages
+          mk = Path('target/linux/qualcommax/Makefile')
+          t = mk.read_text()
+          old = 'DEFAULT_PACKAGES += \\\n\tkmod-usb3 kmod-usb-dwc3 kmod-usb-dwc3-qcom \\\n\tkmod-leds-gpio kmod-gpio-button-hotplug \\\n\tkmod-ath11k-ahb wpad-openssl \\\n\tuboot-envtools losetup \\\n\tautomount cpufreq\n'
+          new = 'DEFAULT_PACKAGES += \\\n\tkmod-leds-gpio kmod-gpio-button-hotplug \\\n\tuboot-envtools\n'
+          assert old in t
+          mk.write_text(t.replace(old, new, 1))
+
+          tm = Path('target/linux/qualcommax/ipq60xx/target.mk')
+          x = tm.read_text()
+          assert 'DEFAULT_PACKAGES += ath11k-firmware-ipq6018\n' in x
+          tm.write_text(x.replace('DEFAULT_PACKAGES += ath11k-firmware-ipq6018\n', '', 1))
+
+          im = Path('target/linux/qualcommax/image/ipq60xx.mk')
+          y = im.read_text()
+          assert '\tDEVICE_PACKAGES := ipq-wifi-zn_m2\n' in y
+          im.write_text(y.replace('\tDEVICE_PACKAGES := ipq-wifi-zn_m2\n', '\tDEVICE_PACKAGES :=\n', 1))
+
+          # 3) Use plain dnsmasq instead of dnsmasq-full in router defaults
+          inc = Path('include/target.mk')
+          z = inc.read_text()
+          assert '\tdnsmasq-full \\\n' in z
+          inc.write_text(z.replace('\tdnsmasq-full \\\n', '\tdnsmasq \\\n', 1))
+          PY
+
+          # First-boot defaults: LAN 192.168.88.1, hostname OWRT, root password "password"
+          # WAN/PPPoE credentials are intentionally NOT stored in this public repository.
+          mkdir -p files/etc/uci-defaults
+          cat > files/etc/uci-defaults/99-zn-m2-defaults <<'EOF'
+          #!/bin/sh
+          uci -q batch <<'UCI'
+          set system.@system[0].hostname='OWRT'
+          set system.@system[0].timezone='CST-8'
+          set system.@system[0].zonename='Asia/Shanghai'
+          set network.lan.ipaddr='192.168.88.1'
+          set network.lan.netmask='255.255.255.0'
+          commit
+          UCI
+          echo 'root:$6$znm2slim$pQqUu2Ic.93pMq97vKAsZQZHJL4d6sH4N/bvWbdjBdt8vWtcv6G36GuDlCSAhiPMUPd3ZFqP4xPcnd0erIlF/1:0:0:99999:7:::' > /etc/shadow
+          chmod 600 /etc/shadow
+          exit 0
+          EOF
+          chmod 755 files/etc/uci-defaults/99-zn-m2-defaults
+
+          # Only needed feeds: packages (cgi-io) + luci (luci-light)
+          cat > feeds.conf.default <<'EOF'
+          src-git packages https://github.com/immortalwrt/packages.git
+          src-git luci https://github.com/immortalwrt/luci.git
+          EOF
+
+          cat > .config <<'EOF'
+          CONFIG_TARGET_qualcommax=y
+          CONFIG_TARGET_qualcommax_ipq60xx=y
+          CONFIG_TARGET_qualcommax_ipq60xx_DEVICE_zn_m2=y
+          # CONFIG_TARGET_ROOTFS_INITRAMFS is not set
+          CONFIG_PACKAGE_luci-light=y
+          EOF
+
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          make defconfig
+
+          # Sanity checks before the long build
+          grep -q '0x0 0x40000000 0x0 0x40000000' target/linux/qualcommax/dts/ipq6000-m2.dts
+          grep -q '^CONFIG_PACKAGE_base-files=y' .config
+          grep -q '^CONFIG_PACKAGE_busybox=y' .config
+          grep -q '^CONFIG_PACKAGE_firewall4=y' .config
+          grep -q '^CONFIG_PACKAGE_dnsmasq=y' .config
+          grep -q '^CONFIG_PACKAGE_dropbear=y' .config
+          grep -q '^CONFIG_PACKAGE_luci-light=y' .config
+          grep -q '^CONFIG_PACKAGE_ppp-mod-pppoe=y' .config
+          if grep -q '^CONFIG_PACKAGE_kmod-ath11k-ahb=y' .config; then echo 'Wi-Fi leaked into config'; exit 1; fi
+          if grep -q '^CONFIG_PACKAGE_ipq-wifi-zn_m2=y' .config; then echo 'Wi-Fi firmware leaked into config'; exit 1; fi
+          cp .config /tmp/zn-m2-slim.config
+
+      - name: Build firmware
+        run: |
+          set -o pipefail
+          cd build/immortalwrt
+          make download -j8 2>&1 | tee download.log
+          make -j$(nproc) 2>&1 | tee build.log || { tail -120 build.log; exit 1; }
+
+      - name: Collect artifacts
+        run: |
+          set -euxo pipefail
+          cd build/immortalwrt
+          BIN_DIR=bin/targets/qualcommax/ipq60xx
+          ls -lh "$BIN_DIR"
+          cp "$BIN_DIR"/*zn_m2*squashfs-sysupgrade.bin ../out/zn-m2-slim-6.18.67-squashfs-sysupgrade.bin
+          cp "$BIN_DIR"/*zn_m2*squashfs-factory.ubi ../out/zn-m2-slim-6.18.67-squashfs-factory.ubi
+          cp "$BIN_DIR"/*zn_m2.manifest ../out/zn-m2-slim-6.18.67.manifest
+          cp /tmp/zn-m2-slim.config ../out/zn-m2-slim.config
+          cd ../out
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: |
+            build/immortalwrt/build.log
+            build/immortalwrt/download.log
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zn-m2-slim-6.18.67
+          path: out/
+          retention-days: 30
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: zn-m2-slim-${{ github.run_number }}
+          name: ZN-M2 Slim ImmortalWrt 6.18.67 (1GB) build ${{ github.run_number }}
+          body: |
+            ZN-M2 (zn_m2) minimal ImmortalWrt firmware built on GitHub Actions.
+            - Linux 6.18.67, 1GB RAM DTS
+            - Packages: base-files, busybox, firewall4, dnsmasq, dropbear, luci-light + required kmods
+            - Wi-Fi disabled, USB/automount/cpufreq defaults removed
+            - First boot: LAN 192.168.88.1, root password `password`
+          files: |
+            out/*.bin
+            out/*.ubi
+            out/*.manifest
+            out/SHA256SUMS
+            out/zn-m2-slim.config
